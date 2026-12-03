@@ -8,16 +8,47 @@ use crate::model::{self, Column, ResultSet};
 use crate::sqltext;
 use crate::{kit, ui};
 use crate::workspace::{RunAll, RunSql, Save, Workspace};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, GutterColumn, Input, InputEvent, InputHitArea, InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 actions!(rowveil_sql, [Explain, Prettify, TabKey]);
+
+/// The run marker (▶) in the gutter, on the first code line of each statement.
+struct RunMarks {
+    rows: Rc<RefCell<Vec<usize>>>,
+}
+
+impl LineDecorationProvider for RunMarks {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let color = ui::pal(cx).dim;
+        self.rows.borrow().iter().filter(|r| rows.contains(r)).map(|&r| LineDecoration::new(r).with_gutter_icon("rv/play.svg", color)).collect()
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        true
+    }
+}
+
+/// A short highlight of the rows that were sent to the server.
+struct Flash {
+    rows: Range<usize>,
+}
+
+impl LineDecorationProvider for Flash {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let color = ui::pal(cx).accent_soft;
+        (self.rows.start.max(rows.start)..self.rows.end.min(rows.end)).map(|r| LineDecoration::new(r).with_background(color)).collect()
+    }
+}
 
 pub struct SqlView {
     backend: Arc<Backend>,
@@ -35,6 +66,8 @@ pub struct SqlView {
     grid: Option<Entity<TableState<DataGrid>>>,
     json_view: bool,
     focus: FocusHandle,
+    flash: LineDecorationCollection,
+    flash_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -42,10 +75,19 @@ impl SqlView {
     pub fn new(backend: Arc<Backend>, conn: String, dialect: String, title: String, sql: String, saved_id: Option<String>, ws: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true).default_value(sql).placeholder("SELECT …   Ctrl+Enter runs the statement at the cursor"));
         let title = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let run_rows = Rc::new(RefCell::new(sqltext::statement_rows(&editor.read(cx).value())));
+        let marks = Rc::new(RunMarks { rows: run_rows.clone() });
+        let flash = editor.update(cx, |e, cx| {
+            e.create_line_decorations_collection(marks, cx);
+            // Empty until a run: rows 0..0 paint nothing.
+            e.create_line_decorations_collection(Rc::new(Flash { rows: 0..0 }), cx)
+        });
         let ws2 = ws.clone();
+        let rows2 = run_rows.clone();
         let subs = vec![
-            cx.subscribe(&editor, move |_, _, ev: &InputEvent, cx| {
+            cx.subscribe(&editor, move |_, e, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    *rows2.borrow_mut() = sqltext::statement_rows(&e.read(cx).value());
                     let _ = ws2.update(cx, |ws, cx| ws.save_state_later(cx));
                 }
             }),
@@ -56,7 +98,7 @@ impl SqlView {
             }),
         ];
         editor.update(cx, |e, cx| e.focus(window, cx));
-        Self { backend, conn, dialect, ws, editor, title, saved_id, running: false, status: String::new(), error: None, results: Vec::new(), shown: 0, grid: None, json_view: false, focus: cx.focus_handle(), _subs: subs }
+        Self { backend, conn, dialect, ws, editor, title, saved_id, running: false, status: String::new(), error: None, results: Vec::new(), shown: 0, grid: None, json_view: false, focus: cx.focus_handle(), flash, flash_task: None, _subs: subs }
     }
 
     /// Autocomplete uses this schema (set again after a schema reload).
@@ -74,20 +116,57 @@ impl SqlView {
         self.title.read(cx).value().to_string()
     }
 
-    /// The selection, or the statement at the cursor.
-    fn current_statement(&self, cx: &App) -> String {
+    /// The byte range of the selection, or of the statement at the cursor.
+    fn current_range(&self, cx: &App) -> Option<Range<usize>> {
         let e = self.editor.read(cx);
         let sel = e.selected_range();
-        let text = e.value().to_string();
+        let text = e.value();
         if sel.start < sel.end && sel.end <= text.len() {
-            return text[sel].to_string();
+            return Some(sel);
         }
-        sqltext::statement_at(&text, e.cursor()).map(|r| text[r].to_string()).unwrap_or_default()
+        sqltext::statement_at(&text, e.cursor())
+    }
+
+    /// The selection, or the statement at the cursor.
+    fn current_statement(&self, cx: &App) -> String {
+        let text = self.text(cx);
+        self.current_range(cx).and_then(|r| text.get(r).map(str::to_string)).unwrap_or_default()
     }
 
     fn run_current(&mut self, _: &RunSql, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.current_statement(cx);
+        let range = self.current_range(cx);
+        self.run_range(range, window, cx);
+    }
+
+    /// Runs a byte range of the editor text and highlights its rows for a moment.
+    fn run_range(&mut self, range: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        let Some(r) = range.filter(|r| r.end <= text.len()) else { return };
+        let sql = text[r.clone()].to_string();
+        if self.running || sql.trim().is_empty() {
+            return;
+        }
+        let rows = sqltext::row_of(&text, r.start)..sqltext::row_of(&text, r.end) + 1;
+        self.flash.set_provider(Rc::new(Flash { rows }), cx);
+        let flash = self.flash.clone();
+        self.flash_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+            let _ = cx.update(|cx| flash.clear(cx));
+        }));
         self.execute(sql, window, cx);
+    }
+
+    /// A click on a run marker runs the statements that start on its row.
+    fn gutter_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(hit) = self.editor.read(cx).hit_test(ev.position) else { return };
+        let (InputHitArea::Gutter { column: Some(GutterColumn::Icons), .. }, Some(row)) = (hit.area, hit.row) else { return };
+        let text = self.text(cx);
+        let Some(range) = sqltext::statements_on_row(&text, row) else { return };
+        cx.stop_propagation();
+        self.run_range(Some(range), window, cx);
     }
 
     fn run_all(&mut self, _: &RunAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,7 +545,7 @@ impl Render for SqlView {
             .child(
                 div().flex_1().min_h_0().child(
                     gpui_kit::component::v_resizable("sql-split")
-                        .child(gpui_kit::component::resizable_panel().size(px(240.)).size_range(px(90.)..px(2000.)).child(div().size_full().bg(p.bg).py(px(10.)).child(Editor::new(&self.editor).h_full().bordered(false).font_family(kit::cx_mono(cx)).text_size(px(13.)))))
+                        .child(gpui_kit::component::resizable_panel().size(px(240.)).size_range(px(90.)..px(2000.)).child(div().size_full().bg(p.bg).py(px(10.)).capture_any_mouse_down(cx.listener(Self::gutter_mouse_down)).child(Editor::new(&self.editor).h_full().bordered(false).font_family(kit::cx_mono(cx)).text_size(px(13.)))))
                         .child(gpui_kit::component::resizable_panel().child(v_flex().size_full().child(self.render_results(cx)))),
                 ),
             )

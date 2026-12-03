@@ -29,8 +29,8 @@ struct RunMarks {
 
 impl LineDecorationProvider for RunMarks {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
-        let color = ui::pal(cx).dim;
-        self.rows.borrow().iter().filter(|r| rows.contains(r)).map(|&r| LineDecoration::new(r).with_gutter_icon("rv/play.svg", color)).collect()
+        let color = ui::pal(cx).true_;
+        self.rows.borrow().iter().filter(|r| rows.contains(r)).map(|&r| LineDecoration::new(r).with_gutter_icon("rv/play-fill.svg", color)).collect()
     }
 
     fn has_gutter_icons(&self) -> bool {

@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 rowveil = { path = "..", default-features = false }
-gpui-kit = { version = "0.11.0", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql"] }
 anyhow = "1"
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }

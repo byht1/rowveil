@@ -380,7 +380,7 @@ pub fn dialog(d: gpui_kit::component::dialog::Dialog, title: impl Into<SharedStr
 }
 
 /// A dialog with a custom title element.
-pub fn dialog_el(d: gpui_kit::component::dialog::Dialog, title: impl IntoElement, width: f32, cx: &App) -> gpui_kit::component::dialog::Dialog {
+pub fn dialog_el(d: gpui_kit::component::dialog::Dialog, title: impl IntoElement + 'static, width: f32, cx: &App) -> gpui_kit::component::dialog::Dialog {
     let p = pal(cx);
     d.title(title).w(px(width)).bg(p.elev).border_color(p.border_strong).rounded(px(10.))
 }

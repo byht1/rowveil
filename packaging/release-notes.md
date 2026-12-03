@@ -1,4 +1,4 @@
-Rowveil 0.5.4 lets you **select and copy part of a Redis console result**. It also has the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
+Rowveil 0.5.5 makes the ▶ run marker in the SQL console **easy to see** again. It also has 0.5.4 (**select and copy part of a Redis console result**), the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
 
 ## Downloads
 
@@ -11,6 +11,10 @@ Rowveil 0.5.4 lets you **select and copy part of a Redis console result**. It al
 | Linux (other) | `rowveil-linux-x86_64.tar.gz` | Needs Vulkan, xkbcommon and fontconfig; see README.txt inside. |
 | Server | `rowveil-server-*` | The web UI for a browser or a server (Windows, macOS, Linux). |
 | | `SHA256SUMS.txt` | Checksums. |
+
+## Fixed in 0.5.5
+
+- **SQL console: the ▶ run marker is easy to see.** It is a filled green triangle again, as before the new desktop app. It was a dim outline.
 
 ## New in 0.5.4
 

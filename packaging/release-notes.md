@@ -1,4 +1,4 @@
-Rowveil 0.5.2 brings back **running one SQL statement from several** (the ▶ marker), makes **Redis console results readable** (JSON is formatted) and lets you **copy them**. It also has the fixes of 0.5.1 and everything from 0.5.0, the **new desktop app**.
+Rowveil 0.5.3 fixes a **crash when you delete a Redis key**. It also has everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** (JSON is formatted) and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
 
 ## Downloads
 
@@ -12,7 +12,11 @@ Rowveil 0.5.2 brings back **running one SQL statement from several** (the ▶ ma
 | Server | `rowveil-server-*` | The web UI for a browser or a server (Windows, macOS, Linux). |
 | | `SHA256SUMS.txt` | Checksums. |
 
-## What's new in 0.5.2
+## Fixed in 0.5.3
+
+- **Redis: deleting a key no longer crashes the app.** In 0.5.x, the app closed after you confirmed **Delete key**. Now the key is deleted, its tab closes and the key list updates.
+
+## New in 0.5.2
 
 - **SQL editor: run one statement.** Each statement has a ▶ marker next to its first line. Click it to run only this statement. The rows that run flash briefly. Ctrl+Enter still runs the selection or the statement at the cursor.
 - **Redis console: readable results.** JSON values (from `GET`, `JSON.GET`, a hash field and others) are formatted with indents. Multi-line replies such as `INFO` show as lines, without `

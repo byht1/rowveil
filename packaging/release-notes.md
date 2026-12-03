@@ -1,4 +1,4 @@
-Rowveil 0.5.2 lets you **copy results in the Redis console**. It also has the fixes of 0.5.1 and everything from 0.5.0, the **new desktop app**.
+Rowveil 0.5.2 brings back **running one SQL statement from several** (the ▶ marker), makes **Redis console results readable** (JSON is formatted) and lets you **copy them**. It also has the fixes of 0.5.1 and everything from 0.5.0, the **new desktop app**.
 
 ## Downloads
 
@@ -14,8 +14,12 @@ Rowveil 0.5.2 lets you **copy results in the Redis console**. It also has the fi
 
 ## What's new in 0.5.2
 
+- **SQL editor: run one statement.** Each statement has a ▶ marker next to its first line. Click it to run only this statement. The rows that run flash briefly. Ctrl+Enter still runs the selection or the statement at the cursor.
+- **Redis console: readable results.** JSON values (from `GET`, `JSON.GET`, a hash field and others) are formatted with indents. Multi-line replies such as `INFO` show as lines, without `
+`.
+- **Redis key search with "*": "Next" is at the top.** During a search, the scan progress and the **Next** button stay above the key list, so you do not scroll down to continue.
 - **Redis console: copy a result.** In 0.5.x, the text of a result could not be selected. Each command now has a copy button next to its duration. Right-click a command for **Copy result**, **Copy command** or **Copy command and result**.
-- **Updated UI library** (gpui-kit 0.11). No visible changes are expected.
+- **Updated UI library** (gpui-kit 0.12).
 
 ## Fixed in 0.5.1
 

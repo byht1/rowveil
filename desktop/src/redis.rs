@@ -98,6 +98,19 @@ pub fn glob(text: &str) -> String {
     }
 }
 
+/// A string reply: JSON objects and arrays pretty-printed, multi-line text as lines,
+/// other text quoted (like redis-cli). Continuation lines start with `indent`.
+fn format_string(s: &str, indent: &str) -> String {
+    let t = s.trim();
+    let json = (t.starts_with('{') || t.starts_with('[')).then(|| serde_json::from_str::<Value>(t).ok()).flatten();
+    let text = match json {
+        Some(j) => serde_json::to_string_pretty(&j).unwrap_or_default(),
+        None if s.contains('\n') => s.replace("\r\n", "\n").trim_end().to_string(),
+        None => return serde_json::to_string(s).unwrap_or_default(),
+    };
+    text.replace('\n', &format!("\n{indent}"))
+}
+
 /// Formats a typed reply like redis-cli.
 pub fn format_reply(r: &Value, indent: &str) -> String {
     let v = &r["v"];
@@ -108,7 +121,7 @@ pub fn format_reply(r: &Value, indent: &str) -> String {
         "bool" => if v.as_bool() == Some(true) { "(true)".into() } else { "(false)".into() },
         "status" => v.as_str().unwrap_or("").into(),
         "error" => format!("(error) {}", v.as_str().unwrap_or("")),
-        "string" => serde_json::to_string(v).unwrap_or_default(),
+        "string" => format_string(v.as_str().unwrap_or(""), indent),
         t @ ("array" | "set") => {
             let a = v.as_array().cloned().unwrap_or_default();
             if a.is_empty() {
@@ -256,8 +269,10 @@ impl RedisPane {
                 let v = v.clone();
                 window.defer(cx, move |window, cx| {
                     v.update(cx, |v, cx| {
-                        v.input.update(cx, |s, cx| s.set_value(c, window, cx));
-                        v.run(window, cx);
+                        for line in c.lines() {
+                            v.input.update(cx, |s, cx| s.set_value(line.to_string(), window, cx));
+                            v.run(window, cx);
+                        }
                     });
                 });
             }
@@ -579,13 +594,14 @@ impl RedisPane {
         );
     }
 
-    fn scanned_text(&self) -> String {
+    /// `short`: "~10,000 / 35,025 scanned" for the narrow bar above the list.
+    fn scanned_text(&self, short: bool) -> String {
         let total = self.key_count(self.db) as u64;
         let s = if total > 0 { self.scanned.min(total) } else { self.scanned };
-        if total > 0 {
-            format!("~{} of {} keys scanned", ui::fmt_num(s as i64), ui::fmt_num(total as i64))
-        } else {
-            format!("~{} keys scanned", ui::fmt_num(s as i64))
+        match (total > 0, short) {
+            (true, true) => format!("~{} / {} scanned", ui::fmt_num(s as i64), ui::fmt_num(total as i64)),
+            (true, false) => format!("~{} of {} keys scanned", ui::fmt_num(s as i64), ui::fmt_num(total as i64)),
+            _ => format!("~{} keys scanned", ui::fmt_num(s as i64)),
         }
     }
 
@@ -631,6 +647,29 @@ impl RedisPane {
             .into_any_element()
     }
 
+    /// "Next" / "Continue the search" and the scanned count, while the scan is not done.
+    /// `top`: a fixed bar above the list (during a search), else the end of the list.
+    fn next_block(&self, top: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.done || self.error.is_some() {
+            return None;
+        }
+        let p = ui::pal(cx);
+        let full = self.full_search(cx);
+        let text = div().text_size(px(12.)).text_color(p.muted).child(self.scanned_text(top));
+        let btn = (!(self.loading && full)).then(|| {
+            kit::btn_ghost_sm("next", cx)
+                .loading(self.loading)
+                .disabled(self.loading)
+                .label(if self.loading { "Scanning…".to_string() } else if full { "Continue the search".into() } else { format!("Next {}", ui::fmt_num(self.scan_limit as i64)) })
+                .on_click(cx.listener(|this, _, _, cx| this.scan(false, cx)))
+        });
+        Some(if top {
+            h_flex().mx(px(10.)).mb(px(4.)).pb(px(4.)).gap(px(8.)).border_b_1().border_color(p.border).child(div().flex_1().min_w_0().truncate().child(text)).children(btn).into_any_element()
+        } else {
+            v_flex().items_center().pt(px(6.)).gap(px(6.)).child(text).children(btn).into_any_element()
+        })
+    }
+
     fn render_keys(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = ui::pal(cx);
         let mut list = v_flex().id("keys").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).pb(px(8.));
@@ -664,24 +703,10 @@ impl RedisPane {
                 ix += 1;
             }
         }
-        if !self.done {
-            let full = self.full_search(cx);
-            list = list.child(
-                v_flex()
-                    .items_center()
-                    .pt(px(6.))
-                    .gap(px(6.))
-                    .child(div().text_size(px(12.)).text_color(p.muted).child(self.scanned_text()))
-                    .when(!(self.loading && full), |d| {
-                        d.child(
-                            kit::btn_ghost_sm("next", cx)
-                                .loading(self.loading)
-                                .disabled(self.loading)
-                                .label(if self.loading { "Scanning…".to_string() } else if full { "Continue the search".into() } else { format!("Next {}", ui::fmt_num(self.scan_limit as i64)) })
-                                .on_click(cx.listener(|this, _, _, cx| this.scan(false, cx))),
-                        )
-                    }),
-            );
+        if !self.filtering(cx) {
+            if let Some(next) = self.next_block(false, cx) {
+                list = list.child(next);
+            }
         }
         list
     }
@@ -830,6 +855,7 @@ impl RedisPane {
                     })))
                     .child(kit::icon_btn("reload", "refresh", cx).size(px(20.)).tooltip("Reload keys").on_click(cx.listener(|this, _, _, cx| this.reload(cx)))),
             )
+            .when(self.filtering(cx), |d| d.children(self.next_block(true, cx)))
             .child(self.render_keys(cx))
     }
 
@@ -1900,6 +1926,14 @@ mod tests {
         assert_eq!(format_reply(&int, ""), "(integer) 3");
         let arr: Value = serde_json::from_str(r#"{"t":"array","v":[{"t":"string","v":"a"},{"t":"nil"}]}"#).unwrap();
         assert_eq!(format_reply(&arr, ""), "1) \"a\"\n2) (nil)");
+        let json: Value = serde_json::from_str(r#"{"t":"string","v":"{\"a\":1,\"b\":[true]}"}"#).unwrap();
+        assert_eq!(format_reply(&json, ""), "{\n  \"a\": 1,\n  \"b\": [\n    true\n  ]\n}");
+        let nested: Value = serde_json::from_str(r#"{"t":"array","v":[{"t":"string","v":"[1]"}]}"#).unwrap();
+        assert_eq!(format_reply(&nested, ""), "1) [\n     1\n   ]");
+        let info: Value = serde_json::from_str(r##"{"t":"string","v":"# Keyspace\r\ndb0:keys=1\r\n"}"##).unwrap();
+        assert_eq!(format_reply(&info, ""), "# Keyspace\ndb0:keys=1");
+        let plain: Value = serde_json::from_str(r#"{"t":"string","v":"{not json"}"#).unwrap();
+        assert_eq!(format_reply(&plain, ""), "\"{not json\"");
         assert_eq!(glob("user"), "*user*");
         assert_eq!(glob("user:*"), "user:*");
         assert_eq!(fmt_time(0), "");

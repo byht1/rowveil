@@ -115,6 +115,52 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<Range<usize>> {
     parts.iter().find(|r| cursor >= r.start && cursor <= r.end + 1).cloned().or_else(|| parts.iter().rev().find(|r| r.end <= cursor).cloned()).or_else(|| parts.first().cloned())
 }
 
+/// The zero-based row of a byte offset.
+pub fn row_of(sql: &str, offset: usize) -> usize {
+    sql.as_bytes()[..offset.min(sql.len())].iter().filter(|&&b| b == b'\n').count()
+}
+
+/// The offset of the first code in a statement: after leading blanks and comments.
+fn code_start(sql: &str, r: &Range<usize>) -> usize {
+    let mut i = r.start;
+    loop {
+        let rest = &sql[i..r.end];
+        let trimmed = rest.trim_start();
+        i += rest.len() - trimmed.len();
+        if trimmed.starts_with("--") || trimmed.starts_with('#') {
+            match sql[i..r.end].find('\n') {
+                Some(n) => i += n + 1,
+                None => return r.start,
+            }
+        } else if trimmed.starts_with("/*") {
+            match sql[i + 2..r.end].find("*/") {
+                Some(n) => i += n + 4,
+                None => return r.start,
+            }
+        } else {
+            return if i < r.end { i } else { r.start };
+        }
+    }
+}
+
+/// The row of a statement's first code line.
+fn statement_row(sql: &str, r: &Range<usize>) -> usize {
+    row_of(sql, code_start(sql, r))
+}
+
+/// The rows where a statement starts (its first code line), each once, in order.
+pub fn statement_rows(sql: &str) -> Vec<usize> {
+    let mut rows: Vec<usize> = split(sql).iter().map(|r| statement_row(sql, r)).collect();
+    rows.dedup();
+    rows
+}
+
+/// The statements that start on `row`, as one range (from the first start to the last end).
+pub fn statements_on_row(sql: &str, row: usize) -> Option<Range<usize>> {
+    let on: Vec<Range<usize>> = split(sql).into_iter().filter(|r| statement_row(sql, r) == row).collect();
+    Some(on.first()?.start..on.last()?.end)
+}
+
 pub fn is_ddl(sql: &str) -> bool {
     let s = strip_comments(sql).to_ascii_lowercase();
     s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "create" | "drop" | "alter" | "rename"))
@@ -143,6 +189,17 @@ mod tests {
         assert_eq!(&sql[statement_at(sql, 0).unwrap()], "select 1");
         assert_eq!(&sql[statement_at(sql, 10).unwrap()], "select 1");
         assert_eq!(&sql[statement_at(sql, 13).unwrap()], "select 2");
+    }
+
+    #[test]
+    fn finds_statement_rows() {
+        let sql = "select 1; select 2;\n\n  select\n  3;\n-- c\nselect 4";
+        assert_eq!(statement_rows(sql), vec![0, 2, 5]);
+        assert_eq!(&sql[statements_on_row(sql, 0).unwrap()], "select 1; select 2");
+        assert_eq!(&sql[statements_on_row(sql, 2).unwrap()], "select\n  3");
+        assert_eq!(&sql[statements_on_row(sql, 5).unwrap()], "-- c\nselect 4");
+        assert_eq!(statements_on_row(sql, 1), None);
+        assert_eq!(statements_on_row(sql, 4), None);
     }
 
     #[test]

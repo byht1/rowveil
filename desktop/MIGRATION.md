@@ -71,7 +71,7 @@ in the GPUI desktop app (desktop/), which replaces the web-view desktop app in 0
 - [x] BigQuery footer note: filtered view runs a billed query job; table preview is free
 
 ## SQL tab
-- [~] Editor: highlighting (backticks for mysql/bigquery); run marker in the gutter; flash of the statement sent; multi-cursor  — Next: highlighting; no run marker in the gutter, no flash
+- [x] Editor: highlighting (backticks for mysql/bigquery); run marker in the gutter; flash of the statement sent; multi-cursor  — desktop: highlighting, run marker (▶) in the gutter (gpui-kit 0.12 line decorations + hit_test), flash; multi-cursor from the editor
 - [x] Run current (selection, or statement under/above the cursor), Run all, Explain (`EXPLAIN` / `EXPLAIN QUERY PLAN`); `POST {c}/sql {sql}` → `{results, durationMs}`
 - [x] After DDL-looking statements, reload the schema silently
 - [x] Results: Table/JSON switch; "Result N" picker (default: last with columns); rows "(truncated)", ms, info; Columns menu; Copy as JSON; CSV/JSON download; resizable columns; double-click viewer; Ctrl+C; right-click copy column name

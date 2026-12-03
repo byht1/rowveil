@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::{TableEvent, TableState};
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1756,6 +1757,18 @@ impl ConsoleView {
     }
 }
 
+/// Plain text that the user can select with the mouse and copy (Ctrl+C), drawn as a
+/// borderless code block of the markdown text view, so spaces and lines stay as they are.
+fn selectable_text(id: impl Into<ElementId>, text: &str, color: Hsla, mono: SharedString) -> TextView {
+    let mut fence = "```".to_string();
+    while text.contains(fence.as_str()) {
+        fence.push('`');
+    }
+    let block = StyleRefinement::default().p_0().border_0().bg(transparent_black()).font_family(mono).text_size(px(12.5)).line_height(px(19.)).text_color(color);
+    let style = TextViewStyle::default().paragraph_gap(rems(0.)).code_block(block);
+    TextView::markdown(id, format!("{fence}\n{text}\n{fence}")).style(style).selectable(true)
+}
+
 impl Render for ConsoleView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::pal(cx);
@@ -1788,7 +1801,7 @@ impl Render for ConsoleView {
             );
         }
         for (i, e) in self.log.iter().enumerate() {
-            // GPUI text is not selectable: the copy button and the right-click menu copy instead.
+            // The result text is selectable (Ctrl+C copies a part); the button and the menu copy all.
             // The button stays visible: GPUI does not hit-test an element with opacity 0.
             let out = e.out.clone().unwrap_or_default();
             let (cmd, out2, both) = (e.cmd.clone(), out.clone(), format!("db{}> {}\n{}", e.db, e.cmd, out));
@@ -1816,7 +1829,7 @@ impl Render for ConsoleView {
                     )
                     .child(match &e.out {
                         None => div().font_family(mono.clone()).text_color(p.muted).child("…"),
-                        Some(o) => div().mt(px(2.)).font_family(mono.clone()).text_color(if e.error { p.danger } else { p.t_str }).children(o.lines().map(|l| div().child(if l.is_empty() { " ".to_string() } else { l.to_string() }))),
+                        Some(o) => div().mt(px(2.)).child(selectable_text(("out", i), o, if e.error { p.danger } else { p.t_str }, mono.clone())),
                     })
                     .context_menu(move |menu, _, _| {
                         let (c, o, b) = (cmd.clone(), out2.clone(), both.clone());

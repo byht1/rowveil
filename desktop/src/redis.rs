@@ -1163,18 +1163,15 @@ impl KeyView {
         let fut = self.backend.clone().post(self.path("edit"), json!({ "db": self.db, "key": self.key, "op": op, "args": args }));
         let op = op.to_string();
         let key = self.key.clone();
+        let pane = self.pane.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;
-            let _ = this.update_in(cx, |this, window, cx| match res {
+            let deleted = this.update_in(cx, |this, window, cx| match res {
                 Ok(_) => {
                     match op.as_str() {
                         "delete" => {
                             ui::toast_ok(window, cx, "Key deleted");
-                            let _ = this.pane.update(cx, |p, cx| {
-                                p.forget_key(&key, cx);
-                                p.refresh_overview(cx);
-                            });
-                            return;
+                            return true;
                         }
                         "rename" => {
                             ui::toast_ok(window, cx, "Key renamed");
@@ -1185,9 +1182,20 @@ impl KeyView {
                     if reload {
                         this.load(false, window, cx);
                     }
+                    false
                 }
-                Err(e) => ui::toast_err(window, cx, e.to_string()),
+                Err(e) => {
+                    ui::toast_err(window, cx, e.to_string());
+                    false
+                }
             });
+            // After this view's update: `forget_key` reads every key tab, this one too.
+            if deleted.unwrap_or(false) {
+                let _ = pane.update(cx, |p, cx| {
+                    p.forget_key(&key, cx);
+                    p.refresh_overview(cx);
+                });
+            }
         })
         .detach();
     }

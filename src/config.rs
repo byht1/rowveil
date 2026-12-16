@@ -13,6 +13,9 @@ pub struct ConnConfig {
     pub url: String,
     #[serde(default)]
     pub read_only: bool,
+    /// AI tools (the MCP server) can only read, even when the connection itself allows changes.
+    #[serde(default = "yes")]
+    pub mcp_read_only: bool,
     /// Labels such as DEV, PROD, LOCAL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -28,6 +31,10 @@ pub struct ConnConfig {
 pub const SCAN_LIMIT_DEFAULT: u32 = 10_000;
 pub const SCAN_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 100..=1_000_000;
 
+pub(crate) fn yes() -> bool {
+    true
+}
+
 fn user_source() -> String {
     "user".into()
 }
@@ -40,6 +47,7 @@ pub struct ConnInfo {
     pub dialect: Option<Dialect>,
     pub url: String,
     pub read_only: bool,
+    pub mcp_read_only: bool,
     pub source: String,
     pub tags: Vec<String>,
     pub scan_limit: u32,
@@ -73,6 +81,7 @@ impl ConnConfig {
             dialect: normalize_url(&self.url).ok().map(|(d, _)| d),
             url: mask_url(&self.url),
             read_only: self.read_only || global_read_only,
+            mcp_read_only: self.mcp_read_only,
             source: self.source.clone(),
             tags: self.tags.clone(),
             scan_limit: self.scan_limit.unwrap_or(SCAN_LIMIT_DEFAULT),
@@ -123,6 +132,7 @@ pub fn env_connections(cli_url: Option<&str>) -> Vec<ConnConfig> {
             name: name_from_url(url),
             url: url.to_string(),
             read_only: false,
+            mcp_read_only: true,
             tags: env_tags("DATABASE_TAGS"),
             source: "env".into(),
             scan_limit: None,
@@ -140,6 +150,7 @@ pub fn env_connections(cli_url: Option<&str>) -> Vec<ConnConfig> {
             name,
             url,
             read_only: false,
+            mcp_read_only: true,
             source: "env".into(),
             scan_limit: None,
         });
@@ -221,5 +232,6 @@ mod tests {
         assert_eq!(normalize_tags((0..20).map(|i| format!("t{i}"))).len(), 8);
         let old: ConnConfig = serde_json::from_str(r#"{"id":"a","name":"n","url":"sqlite://x.db"}"#).unwrap();
         assert!(old.tags.is_empty());
+        assert!(old.mcp_read_only, "connections of earlier versions are read-only for MCP");
     }
 }

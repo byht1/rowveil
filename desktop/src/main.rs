@@ -234,18 +234,26 @@ impl AssetSource for AppAssets {
     }
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Run the MCP server on stdin / stdout: gives AI tools access to the saved connections.
+    Mcp,
+}
+
 /// The command line (the same as the earlier desktop app).
 #[derive(clap::Parser, Debug)]
 #[command(name = "rowveil", version = env!("CARGO_PKG_VERSION"), about = "Rowveil: database explorer and query tool")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Database URL or path to a SQLite file to open on start.
     #[arg(env = "DATABASE_URL")]
     url: Option<String>,
     /// Directory for saved connections and settings.
-    #[arg(long, env = "STUDIO_DATA_DIR")]
+    #[arg(long, env = "STUDIO_DATA_DIR", global = true)]
     data_dir: Option<std::path::PathBuf>,
     /// Block all data changes.
-    #[arg(long, env = "STUDIO_READ_ONLY")]
+    #[arg(long, env = "STUDIO_READ_ONLY", global = true)]
     read_only: bool,
 }
 
@@ -271,6 +279,14 @@ fn main() {
         std::env::set_var("STUDIO_DATA_DIR", d);
     }
     let url = cli.url.clone().filter(|u| !u.trim().is_empty()).map(to_url);
+    if let Some(Command::Mcp) = cli.command {
+        // No window: an AI tool started this process and talks to it through stdin / stdout.
+        let res = backend::runtime().block_on(rowveil::mcp::serve(url, backend::data_dir(), cli.read_only));
+        if let Err(e) = &res {
+            eprintln!("rowveil mcp: {e:#}");
+        }
+        std::process::exit(res.is_err() as i32);
+    }
     let _ = START_URL.set(url.is_some());
     let backend = backend::Backend::new(url, cli.read_only);
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {

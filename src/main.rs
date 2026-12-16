@@ -5,9 +5,17 @@ use rowveil::{default_data_dir, router, Options};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Run the MCP server on stdin / stdout: gives AI tools access to the saved connections.
+    Mcp,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "rowveil-server", version, about = "Rowveil: database explorer and query tool (web server)")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Database URL to open on start (postgres://, mysql://, sqlite://).
     #[arg(long, env = "DATABASE_URL")]
     url: Option<String>,
@@ -18,13 +26,13 @@ struct Cli {
     #[arg(long, short, env = "STUDIO_PORT", default_value_t = 4983)]
     port: u16,
     /// Directory for saved connections.
-    #[arg(long, env = "STUDIO_DATA_DIR")]
+    #[arg(long, env = "STUDIO_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
     /// Do not open the browser on start.
     #[arg(long, env = "STUDIO_NO_OPEN")]
     no_open: bool,
     /// Block all data changes.
-    #[arg(long, env = "STUDIO_READ_ONLY")]
+    #[arg(long, env = "STUDIO_READ_ONLY", global = true)]
     read_only: bool,
     /// Basic auth user (auth is enabled when a password is set).
     #[arg(long, env = "STUDIO_USER", default_value = "admin")]
@@ -36,12 +44,16 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if let Some(Command::Mcp) = cli.command {
+        // stdout carries the protocol: no log, no browser.
+        return rowveil::mcp::serve(cli.url, cli.data_dir.unwrap_or_else(default_data_dir), cli.read_only).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "rowveil=info,warn".into()),
         )
         .init();
-    let cli = Cli::parse();
     let opts = Options {
         url: cli.url.clone(),
         data_dir: cli.data_dir.clone().unwrap_or_else(default_data_dir),

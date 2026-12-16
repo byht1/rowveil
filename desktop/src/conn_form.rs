@@ -1,5 +1,5 @@
 //! The connection dialog: new (Fields / URL modes, Test, Save & connect) and edit
-//! (name, tags, read-only, Redis keys per scan; env connections: tags only).
+//! (name, tags, read-only, MCP read-only, Redis keys per scan; env connections: tags only).
 
 use crate::backend::Backend;
 use crate::connurl::{self, Fields, DB_TYPES};
@@ -8,7 +8,7 @@ use crate::{kit, ui};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
@@ -65,6 +65,7 @@ pub struct ConnForm {
     kind: String,
     ssl: String,
     read_only: bool,
+    mcp_read_only: bool,
     show_password: bool,
     tags: Vec<String>,
     status: Option<(bool, String)>,
@@ -140,6 +141,7 @@ impl ConnForm {
         }));
         let tags = edit.as_ref().map(|c| c.tags.clone()).unwrap_or_default();
         let read_only = edit.as_ref().map(|c| c.read_only).unwrap_or(false);
+        let mcp_read_only = edit.as_ref().map(|c| c.mcp_read_only).unwrap_or(true);
         name.update(cx, |s, cx| s.focus(window, cx));
         Self {
             backend,
@@ -149,6 +151,7 @@ impl ConnForm {
             kind: "postgres".into(),
             ssl: "default".into(),
             read_only,
+            mcp_read_only,
             show_password: false,
             tags,
             status: None,
@@ -326,6 +329,7 @@ impl ConnForm {
                 if !c.is_env() {
                     body["name"] = json!(Self::v(&self.name, cx));
                     body["readOnly"] = json!(self.read_only);
+                    body["mcpReadOnly"] = json!(self.mcp_read_only);
                     if c.dialect() == "redis" {
                         match Self::v(&self.scan_limit, cx).trim().parse::<u32>() {
                             Ok(n) => body["scanLimit"] = json!(n),
@@ -340,7 +344,7 @@ impl ConnForm {
                 (format!("/connections/{}", crate::backend::enc(&c.id)), false, body)
             }
             None => match self.url(cx) {
-                Ok(url) => ("/connections".to_string(), true, json!({ "name": Self::v(&self.name, cx), "url": url, "readOnly": self.read_only, "tags": self.tags })),
+                Ok(url) => ("/connections".to_string(), true, json!({ "name": Self::v(&self.name, cx), "url": url, "readOnly": self.read_only, "mcpReadOnly": self.mcp_read_only, "tags": self.tags })),
                 Err(e) => {
                     self.status = Some((false, e));
                     cx.notify();
@@ -551,6 +555,13 @@ impl Render for ConnForm {
                 this.read_only = *checked;
                 cx.notify();
             })));
+            // A read-only connection is read-only for AI tools too.
+            body = body
+                .child(Checkbox::new("mcp-ro").checked(ro || self.mcp_read_only).disabled(ro).label("MCP read-only (AI tools can only read data)").on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.mcp_read_only = *checked;
+                    cx.notify();
+                })))
+                .when(!ro && !self.mcp_read_only, |b| b.child(div().text_size(px(12.)).text_color(p.danger).child("AI tools can run any SQL on this connection: change and delete data, drop tables.")));
             if self.edit.as_ref().is_some_and(|c| c.dialect() == "redis") {
                 body = body
                     .child(Self::field("Keys per scan", Input::new(&self.scan_limit).bg(crate::ui::input_bg()).font_family(kit::cx_mono(cx))))

@@ -1,4 +1,4 @@
-Rowveil 0.5.5 makes the ▶ run marker in the SQL console **easy to see** again. It also has 0.5.4 (**select and copy part of a Redis console result**), the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
+Rowveil 0.5.6 adds an **MCP server**: AI tools can query your databases without seeing the passwords. It also has 0.5.5 (the ▶ run marker in the SQL console is **easy to see** again), 0.5.4 (**select and copy part of a Redis console result**), the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
 
 ## Downloads
 
@@ -11,6 +11,12 @@ Rowveil 0.5.5 makes the ▶ run marker in the SQL console **easy to see** again.
 | Linux (other) | `rowveil-linux-x86_64.tar.gz` | Needs Vulkan, xkbcommon and fontconfig; see README.txt inside. |
 | Server | `rowveil-server-*` | The web UI for a browser or a server (Windows, macOS, Linux). |
 | | `SHA256SUMS.txt` | Checksums. |
+
+## New in 0.5.6
+
+- **MCP server for AI tools.** `rowveil mcp` gives Claude Code, Claude Desktop, Cursor and others access to your saved connections: they list tables, read the schema and run SQL or Redis commands. They never receive the connection URLs and passwords. To set it up in Claude Code: `claude mcp add rowveil -- "C:\Program Files\Rowveil\rowveil.exe" mcp`. The README has the details.
+- **New connection setting: MCP read-only.** It is on by default, also for your existing connections, so AI tools can only read data. Turn it off for a connection to let them run any SQL there. A **Read-only** connection is always read-only for AI tools.
+- **BigQuery: the SELECT template has a limit.** Right-click a table, **New SQL: SELECT … FROM**: the query now ends with `LIMIT 1000`.
 
 ## Fixed in 0.5.5
 

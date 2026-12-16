@@ -34,12 +34,13 @@ Supports **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, **Redis / Valkey** and
   - Run menu: "Run all" and "Explain"; Prettify (`Shift+Alt+F`);
   - VS Code shortcuts: `Alt+↑/↓`, `Shift+Alt+↑/↓`, `Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+/`, `Ctrl+Shift+K`, `Ctrl+L`, `Alt+Click`, `Ctrl+F` and more (the keyboard button in the toolbar lists them all);
   - highlighting, autocomplete (tables, columns, aliases, keywords, dialect functions; `Tab` or `Enter` accepts a suggestion), line numbers, folding, history;
-  - right-click a table: a `SELECT … FROM` template, copy the name; right-click a column header: copy the column name;
+  - right-click a table: a `SELECT … FROM` template (with `LIMIT 1000` for BigQuery), copy the name; right-click a column header: copy the column name;
   - saved queries (`Ctrl+S`): for one connection or for all connections of the dialect, listed in the sidebar;
   - results as a table or JSON, several result sets, resize and hide columns, copy, CSV / JSON export.
 - CSV / JSON export (the current page or all filtered rows, up to 10,000).
 - Themes: Rowveil Light and Rowveil Dark (follows the system by default), Graphite, Paper, One Dark Pro, Dracula, Nord, GitHub Light (button at the bottom of the sidebar, preview on hover).
 - Read-only mode. Optional Basic Auth.
+- MCP server: AI tools query your databases without seeing the passwords, read-only by default.
 
 ### Redis
 
@@ -116,6 +117,39 @@ cargo build --release --no-default-features --bin rowveil-server   # the web ser
 
 Packages: `packaging/windows/build-msi.ps1` (WiX 5), `packaging/macos/build-dmg.sh`, `packaging/linux/package.sh`. A `v*` tag runs `.github/workflows/release.yml`: it builds all three systems, tests the installers and publishes the release.
 
+## MCP server for AI tools
+
+`rowveil mcp` gives an AI tool (Claude Code, Claude Desktop, Cursor and others) access to your saved connections. It talks over stdin / stdout, opens no port, and works while the app window is closed. `rowveil-server mcp` does the same.
+
+Claude Code:
+
+```bash
+claude mcp add rowveil -- "C:\Program Files\Rowveil\rowveil.exe" mcp
+```
+
+Other clients (use the path of your `rowveil`):
+
+```json
+{
+  "mcpServers": {
+    "rowveil": { "command": "C:\\Program Files\\Rowveil\\rowveil.exe", "args": ["mcp"] }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | Names, database types, tags, read-only state |
+| `get_schema` | Tables and views; columns, keys and indexes of a table |
+| `run_sql` | Runs SQL; returns 100 rows by default, up to 5,000 |
+| `redis_command` | Runs a Redis command (`CONFIG` and `ACL` are blocked: they can show passwords) |
+
+**Passwords.** The AI tool never receives a connection URL or a password. They are still stored as plain text in `connections.json`: an AI tool that can read your files can open that file.
+
+**Access.** Each connection has an **MCP read-only** setting. It is on by default, also for connections saved before this setting existed. Turn it off to let AI tools run any SQL on that connection. A connection with **Read-only** on is always read-only for AI tools. Connections from environment variables are always read-only for AI tools. A change applies to the next call.
+
+In read-only mode the database blocks the changes: PostgreSQL and MySQL run the statement in a `READ ONLY` transaction and roll it back, a SQLite file is opened read-only, and BigQuery does a dry run first and accepts only `SELECT`. Redis accepts only commands that read. A function with effects outside the transaction (for example `pg_terminate_backend`) still works if the database user may call it: use a database user with few rights for important data.
+
 ## Browser version and Docker
 
 `rowveil-server` serves the same UI to a browser. Use it for Docker and for access from other machines.
@@ -189,7 +223,7 @@ cargo run --manifest-path desktop/Cargo.toml -- examples/testbed/testbed.db  # d
 cargo run --bin rowveil-server -- --url sqlite://examples/testbed/testbed.db  # browser
 ```
 
-Layout: `src/lib.rs` is the server and API, `src/main.rs` is `rowveil-server`, `desktop/` is the desktop app (GPUI, its own Cargo workspace; it uses the API router in-process), `src/bin/desktop.rs` is the earlier web-view window (no longer released), `src/kv.rs` is Redis, `src/bigquery.rs` is BigQuery, `src/update.rs` is the updater, `build.rs` adds the icon and `.exe` metadata. Without the desktop (Linux / Docker): `cargo build --no-default-features --bin rowveil-server`.
+Layout: `src/lib.rs` is the server and API, `src/main.rs` is `rowveil-server`, `desktop/` is the desktop app (GPUI, its own Cargo workspace; it uses the API router in-process), `src/bin/desktop.rs` is the earlier web-view window (no longer released), `src/kv.rs` is Redis, `src/bigquery.rs` is BigQuery, `src/mcp.rs` is the MCP server, `src/update.rs` is the updater, `build.rs` adds the icon and `.exe` metadata. Without the desktop (Linux / Docker): `cargo build --no-default-features --bin rowveil-server`.
 
 `ROWVEIL_UPDATE_FEED` points the updater at another releases feed (for tests).
 

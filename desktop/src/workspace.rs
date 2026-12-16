@@ -405,7 +405,7 @@ impl Workspace {
 
     fn open_select(&mut self, t: &Table, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.table_ref(t);
-        self.open_sql(format!("SELECT  FROM {name}"), None, None, window, cx);
+        self.open_sql(select_template(&self.dialect(), &name), None, None, window, cx);
         if let Some(Tab::Sql(v)) = self.tabs.last() {
             v.update(cx, |v, cx| {
                 v.editor.update(cx, |e, cx| {
@@ -1052,6 +1052,13 @@ pub fn shortcuts_dialog(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// The text of "New SQL: SELECT … FROM"; the cursor goes between SELECT and FROM.
+/// BigQuery tables can be huge, so the query starts with a row limit.
+fn select_template(dialect: &str, table: &str) -> String {
+    let limit = if dialect == "bigquery" { " LIMIT 1000" } else { "" };
+    format!("SELECT  FROM {table}{limit}")
+}
+
 fn compact(n: i64) -> String {
     match n {
         n if n >= 1_000_000_000 => format!("{:.1}B", n as f64 / 1e9),
@@ -1164,5 +1171,16 @@ impl Render for QueryForm {
                         }
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_template;
+
+    #[test]
+    fn select_template_limits_bigquery() {
+        assert_eq!(select_template("bigquery", "sales.orders"), "SELECT  FROM sales.orders LIMIT 1000");
+        assert_eq!(select_template("postgres", "orders"), "SELECT  FROM orders");
     }
 }

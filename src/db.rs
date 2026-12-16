@@ -7,7 +7,7 @@ use serde_json::Value;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Either, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Either, Executor, Row, TypeInfo, ValueRef};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,7 +76,7 @@ pub fn normalize_url(raw: &str) -> Result<(Dialect, String)> {
     bail!("Unsupported connection URL. Use postgres://, mysql://, mariadb://, sqlite:// (or a path to a .db file), redis://, rediss:// or bigquery://")
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -125,6 +125,97 @@ pub fn sqlite_target(url: &str) -> (std::path::PathBuf, bool) {
         }
     }
     (path, read_only)
+}
+
+/// Like [`connect`], but a SQLite file opens read-only. Other databases have no such mode:
+/// use [`Db::run_read_only`] for their queries.
+pub async fn connect_read_only(raw_url: &str) -> Result<Db> {
+    let (dialect, url) = normalize_url(raw_url)?;
+    if dialect != Dialect::Sqlite {
+        return connect(raw_url).await;
+    }
+    let (path, _) = sqlite_target(&url);
+    if !path.is_file() {
+        bail!("SQLite file not found: {}", path.display());
+    }
+    let opts = SqliteConnectOptions::new().filename(&path).read_only(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(opts)
+        .await
+        .with_context(|| format!("SQLite connection failed: {}", path.display()))?;
+    Ok(Db::Lite(pool, true))
+}
+
+/// The SQL after leading spaces, comments and "(".
+fn skip_comments(sql: &str) -> &str {
+    let mut s = sql;
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        if s.starts_with("--") || s.starts_with('#') {
+            s = s.split_once('\n').map(|x| x.1).unwrap_or("");
+        } else if s.starts_with("/*") && !s.starts_with("/*!") && !s.starts_with("/*M!") {
+            // MySQL runs the text of /*! ... */, so it is not a comment.
+            s = s[2..].split_once("*/").map(|x| x.1).unwrap_or("");
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Allows only statements that read. It keeps away transaction control and the statements that
+/// a READ ONLY transaction does not block (SET, KILL, ATTACH, VACUUM INTO...).
+fn check_read_statement(d: Dialect, sql: &str) -> Result<()> {
+    let word = skip_comments(sql).chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase();
+    let ok = match word.as_str() {
+        "select" | "with" | "values" | "explain" => true,
+        "show" | "table" => matches!(d, Dialect::Postgres | Dialect::Mysql),
+        "describe" | "desc" => d == Dialect::Mysql,
+        "pragma" => d == Dialect::Sqlite,
+        _ => false,
+    };
+    if !ok {
+        bail!("Read-only mode: only statements that read data are allowed (SELECT, WITH, EXPLAIN...)");
+    }
+    // MySQL writes a server file even in a READ ONLY transaction.
+    if d == Dialect::Mysql {
+        let lower = sql.to_ascii_lowercase();
+        if lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == "outfile" || w == "dumpfile") {
+            bail!("Read-only mode: INTO OUTFILE and INTO DUMPFILE are not allowed");
+        }
+    }
+    Ok(())
+}
+
+/// Whether a SQLite script has more than one statement.
+fn sqlite_has_several(sql: &str) -> bool {
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        let tail = &rest[c.len_utf8()..];
+        rest = if rest.starts_with("--") {
+            rest.split_once('\n').map(|x| x.1).unwrap_or("")
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/").map(|x| x.1).unwrap_or("")
+        } else if matches!(c, '\'' | '"' | '`' | '[') {
+            // A doubled quote reads as two neighbouring strings: the result is the same.
+            tail.split_once(if c == '[' { ']' } else { c }).map(|x| x.1).unwrap_or("")
+        } else if c == ';' {
+            return has_text(tail);
+        } else {
+            tail
+        };
+    }
+    false
+}
+
+/// Whether SQL has anything besides spaces, comments and ";".
+fn has_text(sql: &str) -> bool {
+    let mut s = skip_comments(sql);
+    while let Some(t) = s.strip_prefix(';') {
+        s = skip_comments(t);
+    }
+    !s.is_empty()
 }
 
 pub async fn connect(raw_url: &str) -> Result<Db> {
@@ -407,6 +498,76 @@ pub fn sqlite_kind(decl: &str) -> String {
     k.into()
 }
 
+/// Runs raw SQL on an executor and collects its result sets.
+macro_rules! collect {
+    ($d:expr, $sql:expr, $pool:expr, $cell:ident) => {{
+        let mut sets: Vec<ResultSet> = Vec::new();
+        let mut cols: Option<Vec<ResultColumn>> = None;
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut truncated = false;
+        let mut stream = sqlx::raw_sql($sql).fetch_many($pool);
+        while let Some(item) = stream.try_next().await? {
+            match item {
+                Either::Left(res) => {
+                    sets.push(ResultSet {
+                        columns: cols.take().unwrap_or_default(),
+                        rows: std::mem::take(&mut rows),
+                        rows_affected: res.rows_affected(),
+                        truncated,
+                        info: None,
+                    });
+                    truncated = false;
+                }
+                Either::Right(row) => {
+                    if cols.is_none() {
+                        cols = Some(
+                            row.columns()
+                                .iter()
+                                .map(|c| {
+                                    let t = c.type_info().name().to_string();
+                                    ResultColumn {
+                                        name: c.name().to_string(),
+                                        kind: kind_from_type_name($d, &t),
+                                        type_name: t,
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                    if rows.len() >= CONSOLE_ROW_LIMIT {
+                        truncated = true;
+                        continue;
+                    }
+                    let kinds: Vec<String> = cols
+                        .as_ref()
+                        .map(|c| c.iter().map(|c| c.kind.clone()).collect())
+                        .unwrap_or_default();
+                    let vals = (0..row.len())
+                        .map(|i| {
+                            let v = $cell(&row, i);
+                            match kinds.get(i) {
+                                Some(k) => typed_value(k, v),
+                                None => v,
+                            }
+                        })
+                        .collect();
+                    rows.push(vals);
+                }
+            }
+        }
+        if cols.is_some() || !rows.is_empty() {
+            sets.push(ResultSet {
+                columns: cols.take().unwrap_or_default(),
+                rows,
+                rows_affected: 0,
+                truncated,
+                info: None,
+            });
+        }
+        sets
+    }};
+}
+
 impl Db {
     pub fn dialect(&self) -> Dialect {
         match self {
@@ -508,80 +669,58 @@ impl Db {
     #[allow(deprecated)]
     pub async fn run_console(&self, sql: &str) -> Result<Vec<ResultSet>> {
         let d = self.dialect();
-        macro_rules! collect {
-            ($pool:expr, $cell:ident) => {{
-                let mut sets: Vec<ResultSet> = Vec::new();
-                let mut cols: Option<Vec<ResultColumn>> = None;
-                let mut rows: Vec<Vec<Value>> = Vec::new();
-                let mut truncated = false;
-                let mut stream = sqlx::raw_sql(sql).fetch_many($pool);
-                while let Some(item) = stream.try_next().await? {
-                    match item {
-                        Either::Left(res) => {
-                            sets.push(ResultSet {
-                                columns: cols.take().unwrap_or_default(),
-                                rows: std::mem::take(&mut rows),
-                                rows_affected: res.rows_affected(),
-                                truncated,
-                                info: None,
-                            });
-                            truncated = false;
-                        }
-                        Either::Right(row) => {
-                            if cols.is_none() {
-                                cols = Some(
-                                    row.columns()
-                                        .iter()
-                                        .map(|c| {
-                                            let t = c.type_info().name().to_string();
-                                            ResultColumn {
-                                                name: c.name().to_string(),
-                                                kind: kind_from_type_name(d, &t),
-                                                type_name: t,
-                                            }
-                                        })
-                                        .collect(),
-                                );
-                            }
-                            if rows.len() >= CONSOLE_ROW_LIMIT {
-                                truncated = true;
-                                continue;
-                            }
-                            let kinds: Vec<String> = cols
-                                .as_ref()
-                                .map(|c| c.iter().map(|c| c.kind.clone()).collect())
-                                .unwrap_or_default();
-                            let vals = (0..row.len())
-                                .map(|i| {
-                                    let v = $cell(&row, i);
-                                    match kinds.get(i) {
-                                        Some(k) => typed_value(k, v),
-                                        None => v,
-                                    }
-                                })
-                                .collect();
-                            rows.push(vals);
-                        }
-                    }
-                }
-                if cols.is_some() || !rows.is_empty() {
-                    sets.push(ResultSet {
-                        columns: cols.take().unwrap_or_default(),
-                        rows,
-                        rows_affected: 0,
-                        truncated,
-                        info: None,
-                    });
-                }
-                sets
-            }};
-        }
         let sets = match self {
-            Db::Pg(p) => collect!(p, pg_cell),
-            Db::My(p) => collect!(p, my_cell),
-            Db::Lite(p, _) => collect!(p, lite_cell),
+            Db::Pg(p) => collect!(d, sql, p, pg_cell),
+            Db::My(p) => collect!(d, sql, p, my_cell),
+            Db::Lite(p, _) => collect!(d, sql, p, lite_cell),
             Db::Bq(b) => b.run_console(sql).await?,
             Db::Redis(_) => bail!(NOT_SQL),
+        };
+        Ok(sets)
+    }
+
+    /// Runs one SQL statement that cannot change data: the database enforces it.
+    /// PostgreSQL and MySQL use a READ ONLY transaction that is always rolled back, BigQuery reports the statement type
+    /// in a dry run. A SQLite pool must come from [`connect_read_only`].
+    #[allow(deprecated)]
+    pub async fn run_read_only(&self, sql: &str) -> Result<Vec<ResultSet>> {
+        const ONE: &str = "Read-only mode runs one SQL statement at a time";
+        let d = self.dialect();
+        if let Db::Bq(b) = self {
+            b.check_read_only(sql).await?;
+            return b.run_console(sql).await;
+        }
+        check_read_statement(d, sql)?;
+        // A second statement could end the transaction. Without an inner ";" there is only one;
+        // otherwise the server decides: it prepares a single statement only.
+        let several = sql.trim().trim_end_matches(';').contains(';');
+        let sets = match self {
+            Db::Pg(p) => {
+                let mut tx = p.begin_with("BEGIN READ ONLY").await?;
+                if several {
+                    (&mut *tx).prepare(sql).await.context(ONE)?;
+                }
+                let sets = collect!(d, sql, &mut *tx, pg_cell);
+                tx.rollback().await?;
+                sets
+            }
+            Db::My(p) => {
+                let mut tx = p.begin_with("START TRANSACTION READ ONLY").await?;
+                if several {
+                    (&mut *tx).prepare(sql).await.context(ONE)?;
+                }
+                let sets = collect!(d, sql, &mut *tx, my_cell);
+                tx.rollback().await?;
+                sets
+            }
+            Db::Lite(_, false) => bail!("The SQLite file is not open read-only"),
+            Db::Lite(p, true) => {
+                if sqlite_has_several(sql) {
+                    bail!(ONE);
+                }
+                collect!(d, sql, p, lite_cell)
+            }
+            Db::Bq(_) | Db::Redis(_) => bail!(NOT_SQL),
         };
         Ok(sets)
     }
@@ -613,5 +752,55 @@ mod tests {
         let (_, ro) = sqlite_target("sqlite://./x.db?mode=ro");
         assert!(ro);
         assert_eq!(sqlite_target("sqlite::memory:").0.as_os_str(), ":memory:");
+    }
+
+    #[test]
+    fn read_statements() {
+        let ok = |d, sql| check_read_statement(d, sql).is_ok();
+        assert!(ok(Dialect::Postgres, "-- note\n/* a */ (SELECT replace(a, 'x', 'update') FROM t)"));
+        assert!(ok(Dialect::Mysql, "describe t"));
+        assert!(!ok(Dialect::Postgres, "commit"));
+        assert!(!ok(Dialect::Postgres, "set transaction read write"));
+        assert!(!ok(Dialect::Mysql, "/*!50000 delete from t */"));
+        assert!(!ok(Dialect::Mysql, "select 1 into outfile '/tmp/x'"));
+        assert!(!ok(Dialect::Sqlite, "vacuum into 'x.db'"));
+        assert!(!ok(Dialect::Sqlite, ""));
+    }
+
+    #[test]
+    fn sqlite_statement_count() {
+        for one in ["select 1", "select 1; ", "select ';'", "select 'it''s; ok';", "select 1 -- a; b\n", "select [a;b] /* ; */ ;; -- end"] {
+            assert!(!sqlite_has_several(one), "{one}");
+        }
+        for many in ["select 1; select 2", "select 'a'; vacuum into 'x'", "select 1 /* ; */; -- x\n select 2"] {
+            assert!(sqlite_has_several(many), "{many}");
+        }
+    }
+
+    /// Needs the testbed databases: `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn read_only_on_servers() {
+        for (url, bad) in [
+            (
+                "postgres://postgres:postgres@localhost:54329/testbed",
+                &["create table mcp_x (a int)", "with x as (select 1) select set_config('transaction_read_only', 'off', false)", "select 1; commit; create table mcp_x (a int)", "select 1 as a into mcp_x"][..],
+            ),
+            (
+                "mysql://root:root@localhost:13306/testbed",
+                &["create table mcp_x (a int)", "select 1; commit; create table mcp_x (a int)"][..],
+            ),
+        ] {
+            let db = connect_read_only(url).await.unwrap();
+            let r = db.run_read_only("select ';' as a, replace('abc', 'b', 'update') as b;").await.unwrap();
+            assert_eq!(r[0].rows.len(), 1);
+            db.run_read_only("select 1").await.unwrap();
+            for sql in bad {
+                assert!(db.run_read_only(sql).await.is_err(), "{sql}");
+            }
+            // PostgreSQL runs this one even in a READ ONLY transaction; the rollback removes the table.
+            let _ = db.run_read_only("explain analyze create table mcp_x as select 1").await;
+            assert!(db.run_read_only("select * from mcp_x").await.is_err());
+        }
     }
 }

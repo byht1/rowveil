@@ -7,6 +7,7 @@ pub mod data;
 pub mod ddl;
 pub mod db;
 pub mod kv;
+pub mod mcp;
 pub mod prefs;
 pub mod queries;
 pub mod schema;
@@ -240,6 +241,8 @@ struct NewConnection {
     url: String,
     #[serde(default)]
     read_only: bool,
+    #[serde(default = "config::yes")]
+    mcp_read_only: bool,
     #[serde(default)]
     tags: Vec<String>,
 }
@@ -259,6 +262,7 @@ async fn add_connection(State(st): State<Shared>, Json(body): Json<NewConnection
         name,
         url: body.url.trim().to_string(),
         read_only: body.read_only,
+        mcp_read_only: body.mcp_read_only,
         tags: config::normalize_tags(&body.tags),
         source: "user".into(),
         scan_limit: None,
@@ -276,6 +280,7 @@ struct ConnectionPatch {
     name: Option<String>,
     tags: Option<Vec<String>>,
     read_only: Option<bool>,
+    mcp_read_only: Option<bool>,
     scan_limit: Option<u32>,
 }
 
@@ -285,7 +290,7 @@ async fn update_connection(State(st): State<Shared>, Path(id): Path<String>, Jso
     let mut conns = st.conns.write().await;
     let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| not_found("Connection"))?;
     let env = c.source == "env";
-    if env && (p.name.is_some() || p.read_only.is_some() || p.scan_limit.is_some()) {
+    if env && (p.name.is_some() || p.read_only.is_some() || p.mcp_read_only.is_some() || p.scan_limit.is_some()) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Connections from environment variables accept only tags".into()));
     }
     if let Some(name) = p.name {
@@ -297,6 +302,9 @@ async fn update_connection(State(st): State<Shared>, Path(id): Path<String>, Jso
     }
     if let Some(ro) = p.read_only {
         c.read_only = ro;
+    }
+    if let Some(ro) = p.mcp_read_only {
+        c.mcp_read_only = ro;
     }
     if let Some(n) = p.scan_limit {
         if !config::SCAN_LIMIT_RANGE.contains(&n) {

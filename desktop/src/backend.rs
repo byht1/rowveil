@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use tower::ServiceExt as _;
 
 /// The runtime for sqlx, redis and reqwest (they need tokio).
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

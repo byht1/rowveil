@@ -231,6 +231,7 @@ impl Home {
                     .text_color(theme.muted_foreground)
                     .child(model::dialect_label(c.dialect()))
                     .when(c.read_only, |d| d.child("· read-only"))
+                    .when(!c.read_only && !c.mcp_read_only, |d| d.child("· MCP can write"))
                     .when(c.is_env(), |d| d.child("· env"))
                     .when(last, |d| d.child("· last used")),
             )

@@ -11,6 +11,7 @@ pub struct Conn {
     pub dialect: Option<String>,
     pub url: String,
     pub read_only: bool,
+    pub mcp_read_only: bool,
     pub source: String,
     pub tags: Vec<String>,
     pub scan_limit: u32,

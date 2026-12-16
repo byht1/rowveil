@@ -474,6 +474,31 @@ impl Bq {
         Ok((rows, total))
     }
 
+    /// Fails unless the SQL is a single query. A dry run reports the statement type; it costs nothing.
+    pub async fn check_read_only(&self, sql: &str) -> Result<()> {
+        let text = sql.trim_start();
+        if text.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("explain ")) {
+            return Ok(()); // the console runs it as a dry run
+        }
+        let mut query = json!({ "query": text, "useLegacySql": false });
+        if let Some(ds) = self.default_dataset() {
+            query["defaultDataset"] = json!({ "projectId": self.project, "datasetId": ds });
+        }
+        let mut body = json!({ "configuration": { "dryRun": true, "query": query } });
+        if let Some(l) = &self.location {
+            body["jobReference"] = json!({ "projectId": self.project, "location": l });
+        }
+        let v = self.post(&format!("/projects/{}/jobs", enc(&self.project)), &body).await?;
+        check_errors(&v)?;
+        match v["statistics"]["query"]["statementType"].as_str() {
+            Some("SELECT") => Ok(()),
+            Some(t) => bail!("Read-only mode: only a single SELECT query is allowed (this is {t})"),
+            // An emulator may not report the type.
+            None if crate::is_read_query(sql) => Ok(()),
+            None => bail!("Read-only mode: only SELECT queries are allowed"),
+        }
+    }
+
     /// The console. `EXPLAIN <query>` runs a dry run and reports the bytes the query would scan.
     pub async fn run_console(&self, sql: &str) -> Result<Vec<ResultSet>> {
         let trimmed = sql.trim_start();

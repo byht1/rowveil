@@ -613,7 +613,8 @@ function tableContextMenu(e, t) {
   const full = state.schema.dialect !== 'sqlite' && t.schema ? `${t.schema}.${t.name}` : null;
   contextMenu(e, [
     // The cursor stands between SELECT and FROM, and the column suggestions open.
-    { icon: 'terminal', label: 'New SQL: SELECT … FROM', run: () => openSqlTab(`SELECT  FROM ${acTableText(t)}`, 7) },
+    // BigQuery tables can be huge, so the query starts with a row limit.
+    { icon: 'terminal', label: 'New SQL: SELECT … FROM', run: () => openSqlTab(`SELECT  FROM ${acTableText(t)}${state.schema.dialect === 'bigquery' ? ' LIMIT 1000' : ''}`, 7) },
     { icon: 'expand', label: 'Open in a new tab', run: () => openTable(t.schema, t.name, { newTab: true }) },
     { icon: 'copy', label: 'Copy name', run: () => copyText(t.name) },
     full ? { icon: 'copy', label: `Copy ${full}`, run: () => copyText(full) } : null,
@@ -748,10 +749,26 @@ function tagEditor(initial = []) {
   return { dom: box, value: () => { if (input.value.trim()) { add(input.value); input.value = ''; } return tags; } };
 }
 
+/** The "MCP read-only" checkbox. A read-only connection (checkbox `ro`) is read-only for AI tools too. */
+function mcpReadOnlyField(ro, value, disabled = false) {
+  const input = h('input', { type: 'checkbox' });
+  const warn = h('div', { class: 'hint' }, 'AI tools can run any SQL on this connection: change and delete data, drop tables.');
+  const sync = () => {
+    input.checked = ro.checked || value;
+    input.disabled = disabled || ro.checked;
+    warn.hidden = input.checked;
+  };
+  input.addEventListener('change', () => { value = input.checked; sync(); });
+  ro.addEventListener('change', sync);
+  sync();
+  return { nodes: [h('label', { class: 'check' }, input, 'MCP read-only (AI tools can only read data)'), warn], value: () => value };
+}
+
 function openEditConnection(c) {
   const env = c.source === 'env';
   const name = h('input', { class: 'input', value: c.name, disabled: env });
   const ro = h('input', { type: 'checkbox', checked: c.readOnly, disabled: env || state.info?.readOnly });
+  const mcp = mcpReadOnlyField(ro, c.mcpReadOnly, env);
   const tags = tagEditor(c.tags || []);
   const status = h('div', { class: 'form-status' });
   const isRedisConn = c.dialect === 'redis';
@@ -762,6 +779,7 @@ function openEditConnection(c) {
     h('label', {}, 'Tags', tags.dom),
     env ? h('div', { class: 'hint' }, 'This connection comes from an environment variable: only its tags can change here. You can also set them with ', h('code', {}, `DATABASE_TAGS_${c.id.replace(/^env-/, '').toUpperCase()}`), '.') : null,
     h('label', { class: 'check' }, ro, 'Read-only (block data changes)'),
+    ...mcp.nodes,
     isRedisConn ? h('label', {}, 'Keys per scan', scanLimit,
       h('span', { class: 'hint' }, 'The key list and a "*" search walk this many keys at a time; "Next" continues. A search without "*" scans all keys. Default: 10000.')) : null,
     status);
@@ -770,7 +788,7 @@ function openEditConnection(c) {
       save.disabled = true;
       try {
         const patch = { tags: tags.value() };
-        if (!env) { patch.name = name.value; patch.readOnly = ro.checked; }
+        if (!env) { patch.name = name.value; patch.readOnly = ro.checked; patch.mcpReadOnly = mcp.value(); }
         if (isRedisConn && !env) patch.scanLimit = Number(scanLimit.value);
         const updated = await api(`/connections/${c.id}`, { method: 'PATCH', body: patch });
         const i = state.connections.findIndex((x) => x.id === c.id);
@@ -1030,6 +1048,7 @@ function openConnectionModal() {
   let mode = store.get('rs.connMode', 'fields');
   const name = h('input', { class: 'input', placeholder: 'My database' });
   const ro = h('input', { type: 'checkbox' });
+  const mcp = mcpReadOnlyField(ro, true);
   const tags = tagEditor([]);
   const status = h('div', { class: 'form-status' });
   const setStatus = (text, kind) => { status.textContent = text; status.className = `form-status ${kind || ''}`; };
@@ -1189,6 +1208,7 @@ function openConnectionModal() {
     urlPane,
     h('label', {}, h('span', {}, 'Tags ', h('span', { class: 'opt' }, '(optional)')), tags.dom),
     h('label', { class: 'check' }, ro, 'Read-only (block data changes)'),
+    ...mcp.nodes,
     status,
   );
   const test = h('button', {
@@ -1206,7 +1226,7 @@ function openConnectionModal() {
       setStatus('Connecting…');
       save.disabled = true;
       try {
-        const c = await api('/connections', { body: { name: name.value, url: currentUrl(), readOnly: ro.checked, tags: tags.value() } });
+        const c = await api('/connections', { body: { name: name.value, url: currentUrl(), readOnly: ro.checked, mcpReadOnly: mcp.value(), tags: tags.value() } });
         state.connections.push(c);
         close();
         selectConnection(c.id);

@@ -1,4 +1,4 @@
-Rowveil 0.5.6 adds an **MCP server**: AI tools can query your databases without seeing the passwords. It also has 0.5.5 (the ▶ run marker in the SQL console is **easy to see** again), 0.5.4 (**select and copy part of a Redis console result**), the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
+Rowveil 0.5.7 **encrypts the saved passwords** (DPAPI on Windows, the Keychain on macOS, the Secret Service on Linux) and lets AI tools **add connections** through MCP. It also has 0.5.6 (the **MCP server**: AI tools query your databases without seeing the passwords), 0.5.5 (the ▶ run marker in the SQL console is **easy to see** again), 0.5.4 (**select and copy part of a Redis console result**), the fix of 0.5.3 (a crash when you delete a Redis key) and everything from 0.5.2: the ▶ marker that runs **one SQL statement from several**, **readable Redis console results** and more. See below for 0.5.1 and 0.5.0, the **new desktop app**.
 
 ## Downloads
 
@@ -11,6 +11,11 @@ Rowveil 0.5.6 adds an **MCP server**: AI tools can query your databases without 
 | Linux (other) | `rowveil-linux-x86_64.tar.gz` | Needs Vulkan, xkbcommon and fontconfig; see README.txt inside. |
 | Server | `rowveil-server-*` | The web UI for a browser or a server (Windows, macOS, Linux). |
 | | `SHA256SUMS.txt` | Checksums. |
+
+## New in 0.5.7
+
+- **Saved passwords are encrypted.** `connections.json` no longer keeps connection URLs as plain text. Windows uses DPAPI: only your Windows account on this computer can decrypt them. macOS keeps the key in the Keychain, Linux in the Secret Service (GNOME Keyring, KWallet); without one (a server, Docker) the key is in `secret.key`, readable by you only. Your existing connections are encrypted at the first start of 0.5.7. A `connections.json` copied from another computer cannot be decrypted: such a connection shows "(cannot decrypt)", enter its URL again.
+- **MCP: AI tools can add connections.** The new `add_connection` tool tests a connection URL and saves the connection. The connection is read-only for AI tools until you turn **MCP read-only** off. An open Rowveil window shows the new connection when it gets focus.
 
 ## New in 0.5.6
 

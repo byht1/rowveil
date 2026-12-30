@@ -4,6 +4,8 @@
 //! - A connection is read-only for MCP when its "read-only" or "MCP read-only" setting is on
 //!   (the second one is on by default). See [`Db::run_read_only`] for how that is enforced.
 //! - The connection list is read again for each call: changes made in the app apply at once.
+//! - `add_connection` saves a new connection (its URL encrypted, see [`crate::secrets`]). It is
+//!   always read-only for AI tools: only the user can allow writes, in the app.
 
 use crate::config::{self, ConnConfig};
 use crate::db::{self, Db, Dialect, CONSOLE_ROW_LIMIT};
@@ -23,6 +25,7 @@ const DEFAULT_ROWS: usize = 100;
 
 const INSTRUCTIONS: &str = "Rowveil gives access to the user's saved database connections. \
 Call list_connections first, then get_schema, then run_sql (or redis_command for Redis). \
+add_connection saves a new connection for the user; it is read-only for AI tools until the user changes that in Rowveil. \
 A connection with readOnly = true accepts only statements that read data, one per call. \
 On other connections run_sql can change data: be careful, above all with a PROD tag. \
 BigQuery bills by scanned bytes, and LIMIT does not reduce them: select only the columns you need; \
@@ -122,6 +125,10 @@ impl Mcp {
                 .collect();
             return Ok(json!({ "connections": list }));
         }
+        if tool == "add_connection" {
+            let url = text(args, "url")?.trim().to_string();
+            return self.add_connection(&url, args).await.map_err(|e| anyhow!(redact(&format!("{e:#}"), &url)));
+        }
         let conn = self.find(text(args, "connection")?)?;
         let res = match tool {
             "get_schema" => self.get_schema(&conn, args).await,
@@ -131,6 +138,41 @@ impl Mcp {
         };
         // Driver errors can quote parts of the URL.
         res.map_err(|e| anyhow!(redact(&format!("{e:#}"), &conn.url)))
+    }
+
+    /// Checks that the URL connects, then saves the connection, read-only for AI tools.
+    async fn add_connection(&self, url: &str, args: &Map<String, Value>) -> Result<Value> {
+        let db = db::connect(url).await.context("Cannot connect; the connection was not saved")?;
+        let dialect = db.dialect();
+        db.close().await;
+        let name = match args.get("name").and_then(Value::as_str).map(str::trim) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => config::name_from_url(url),
+        };
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        let conn = ConnConfig {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            url: url.to_string(),
+            read_only: args.get("readOnly").and_then(Value::as_bool).unwrap_or(false),
+            mcp_read_only: true,
+            tags: config::normalize_tags(&tags),
+            source: "user".into(),
+            scan_limit: None,
+        };
+        config::append_user_connection(&config::store_path(&self.data_dir), conn.clone())?;
+        Ok(json!({
+            "id": conn.id,
+            "name": conn.name,
+            "dialect": dialect,
+            "tags": conn.tags,
+            "readOnly": true,
+            "note": "Saved in Rowveil. AI tools can only read it; the user can allow changes in the connection settings.",
+        }))
     }
 
     fn connections(&self) -> Vec<ConnConfig> {
@@ -279,6 +321,21 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
         {
+            "name": "add_connection",
+            "description": "Save a new connection in Rowveil from a connection URL (postgres://, mysql://, sqlite://, redis://, bigquery://). The URL is tested first, then stored encrypted; it is never returned. The new connection is read-only for AI tools until the user changes that in Rowveil.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Connection URL, for example postgres://user:password@host:5432/db. Encode special characters of the password (@ as %40)." },
+                    "name": { "type": "string", "description": "Display name (default: taken from the URL)" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Labels such as DEV, PROD, LOCAL" },
+                    "readOnly": { "type": "boolean", "description": "Read-only also for the user in the app (default false)" },
+                },
+                "required": ["url"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        },
+        {
             "name": "get_schema",
             "description": "Without \"table\": list the tables and views of a connection. With \"table\": its columns, primary key, foreign keys and indexes. For Redis: a server overview.",
             "inputSchema": {
@@ -393,6 +450,19 @@ mod tests {
 
         let (t, _) = call(&m, "list_connections", json!({})).await;
         assert!(t.contains("\"readOnly\":true") && !t.contains("sqlite://"), "{t}");
+
+        // add_connection: tested, saved encrypted, read-only for MCP, URL not returned.
+        let (t, err) = call(&m, "add_connection", json!({ "url": url, "name": "Added", "tags": ["dev"] })).await;
+        assert!(!err && !t.contains("sqlite://") && t.contains("\"readOnly\":true"), "{t}");
+        let saved = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+        assert!(!saved.contains("a.db"), "{saved}");
+        let added = config::load_user_connections(&dir.join("connections.json"));
+        assert_eq!((added.len(), added[1].name.as_str(), added[1].mcp_read_only), (2, "Added", true));
+        assert_eq!(added[1].tags, ["DEV"]);
+        assert!(call(&m, "run_sql", json!({ "connection": "Added", "sql": "delete from t" })).await.1);
+        let (t, err) = call(&m, "add_connection", json!({ "url": "postgres://u:s3cret@127.0.0.1:1/db" })).await;
+        assert!(err && !t.contains("s3cret"), "{t}");
+        assert_eq!(config::load_user_connections(&dir.join("connections.json")).len(), 2);
         let (t, _) = call(&m, "get_schema", json!({ "connection": "c1", "table": "t" })).await;
         assert!(t.contains("\"primaryKey\":[\"id\"]"), "{t}");
         assert!(call(&m, "redis_command", json!({ "connection": "c1", "command": "GET a" })).await.1);

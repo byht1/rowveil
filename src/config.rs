@@ -79,7 +79,7 @@ impl ConnConfig {
             id: self.id.clone(),
             name: self.name.clone(),
             dialect: normalize_url(&self.url).ok().map(|(d, _)| d),
-            url: mask_url(&self.url),
+            url: if crate::secrets::is_sealed(&self.url) { "(cannot decrypt)".into() } else { mask_url(&self.url) },
             read_only: self.read_only || global_read_only,
             mcp_read_only: self.mcp_read_only,
             source: self.source.clone(),
@@ -185,26 +185,71 @@ pub fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join("connections.json")
 }
 
+/// Reads the saved connections and decrypts their URLs (see [`crate::secrets`]). A URL that cannot be
+/// decrypted stays encrypted: the connection reports the error, and the next save keeps the value.
 pub fn load_user_connections(path: &Path) -> Vec<ConnConfig> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<ConnConfig>>(&s).ok())
-        .unwrap_or_default()
+    let dir = data_dir_of(path);
+    read_raw(path)
         .into_iter()
         .map(|mut c| {
             c.source = "user".into();
+            match crate::secrets::open(dir, &c.url) {
+                Ok(url) => c.url = url,
+                Err(e) => tracing::warn!("connection {:?}: cannot decrypt the URL: {e:#}", c.name),
+            }
             c
         })
         .collect()
 }
 
+/// Writes the user connections; URLs are encrypted. The file is replaced in one step.
 pub fn save_user_connections(path: &Path, conns: &[ConnConfig]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    let dir = data_dir_of(path);
+    std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    let mut user = Vec::new();
+    for c in conns.iter().filter(|c| c.source == "user") {
+        let mut c = c.clone();
+        c.url = crate::secrets::seal(dir, &c.url).with_context(|| format!("Cannot save the connection {:?}", c.name))?;
+        user.push(c);
     }
-    let user: Vec<&ConnConfig> = conns.iter().filter(|c| c.source == "user").collect();
-    std::fs::write(path, serde_json::to_string_pretty(&user)?)
-        .with_context(|| format!("Cannot write {}", path.display()))
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&user)?).with_context(|| format!("Cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("Cannot write {}", path.display()))
+}
+
+/// Encrypts the URLs that an older version saved as plain text. Returns how many there were.
+pub fn seal_plain_text(path: &Path) -> Result<usize> {
+    let plain = read_raw(path).iter().filter(|c| !c.url.is_empty() && !crate::secrets::is_sealed(&c.url)).count();
+    if plain > 0 {
+        save_user_connections(path, &load_user_connections(path))?;
+    }
+    Ok(plain)
+}
+
+/// Modification time and size of a file; None when it does not exist.
+pub type FileStamp = (std::time::SystemTime, u64);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Adds one connection to connections.json (used by the MCP server, a separate process).
+pub fn append_user_connection(path: &Path, conn: ConnConfig) -> Result<()> {
+    let mut all = load_user_connections(path);
+    all.push(conn);
+    save_user_connections(path, &all)
+}
+
+fn read_raw(path: &Path) -> Vec<ConnConfig> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<ConnConfig>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn data_dir_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
 }
 
 #[cfg(test)]
@@ -233,5 +278,33 @@ mod tests {
         let old: ConnConfig = serde_json::from_str(r#"{"id":"a","name":"n","url":"sqlite://x.db"}"#).unwrap();
         assert!(old.tags.is_empty());
         assert!(old.mcp_read_only, "connections of earlier versions are read-only for MCP");
+    }
+
+    #[test]
+    fn saves_urls_encrypted() {
+        let dir = std::env::temp_dir().join(format!("rowveil-conns-{}", std::process::id()));
+        let path = store_path(&dir);
+        let url = "postgres://u:hunter2@h:5432/db";
+        // An older version wrote the URL as plain text.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, format!(r#"[{{"id":"a","name":"n","url":"{url}"}}]"#)).unwrap();
+        assert_eq!(load_user_connections(&path)[0].url, url);
+        assert_eq!(seal_plain_text(&path).unwrap(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(seal_plain_text(&path).unwrap(), 0);
+        let conns = load_user_connections(&path);
+        assert_eq!(conns[0].url, url);
+        assert_eq!(conns[0].info(false).url, "postgres://u:****@h:5432/db");
+        // A value that cannot be decrypted is kept as it is, and the save does not lose it.
+        let other = if cfg!(windows) { "aesgcm:AAAAAAAAAAAAAAAAAAAAAAAAAAAA" } else { "dpapi:AAAA" };
+        let mut all = conns.clone();
+        all.push(ConnConfig { id: "b".into(), name: "b".into(), url: other.into(), ..conns[0].clone() });
+        save_user_connections(&path, &all).unwrap();
+        let back = load_user_connections(&path);
+        assert_eq!(back[1].url, other);
+        assert_eq!(back[1].info(false).url, "(cannot decrypt)");
+        assert!(normalize_url(&back[1].url).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

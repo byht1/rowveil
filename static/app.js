@@ -298,6 +298,15 @@ async function boot() {
   });
   if (pick) await selectConnection(pick.id);
   else render();
+  // The MCP server (another process) can add connections: read the list again when the tab gets focus.
+  window.addEventListener('focus', async () => {
+    try {
+      const fresh = await api('/connections');
+      if (JSON.stringify(fresh) === JSON.stringify(state.connections)) return;
+      state.connections = fresh;
+      if (!state.connId && !document.querySelector('.overlay')) render();
+    } catch { /* offline: keep the list */ }
+  });
   setTimeout(() => checkForUpdates({ auto: true }), 3000);
   setInterval(() => checkForUpdates({ auto: true }), 6 * 3600 * 1000);
 }

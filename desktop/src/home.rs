@@ -21,6 +21,8 @@ pub struct Home {
     tag_filter: BTreeSet<String>,
     app: WeakEntity<RowveilApp>,
     _sub: Subscription,
+    /// Reloads the list when the window gets focus: the MCP server (another process) can add connections.
+    _focus: Subscription,
 }
 
 pub fn dialect_color(d: &str) -> Hsla {
@@ -57,7 +59,12 @@ impl Home {
         });
         search.update(cx, |s, cx| s.focus(window, cx));
         let tag_filter = tag_filter.into_iter().collect();
-        let mut this = Self { backend, conns: None, error: None, search, tag_filter, app, _sub: sub };
+        let focus = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            if window.is_window_active() {
+                this.reload(cx);
+            }
+        });
+        let mut this = Self { backend, conns: None, error: None, search, tag_filter, app, _sub: sub, _focus: focus };
         this.reload(cx);
         this
     }

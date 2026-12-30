@@ -71,13 +71,21 @@ Builds are on the [Releases](https://github.com/byht1/rowveil/releases/latest) p
 | Debian / Ubuntu | `rowveil-linux-amd64.deb` | `sudo apt install ./rowveil-linux-amd64.deb` |
 | Other Linux | `rowveil-linux-x86_64.tar.gz` | Needs Vulkan, xkbcommon and fontconfig (see `README.txt` in the archive) |
 
-Where data is kept (`connections.json`: connections, passwords in URLs as plain text; `saved-queries.json`: saved queries; `desktop-prefs.json`: theme, tabs, history of the desktop app; `ui-prefs.json`: the same for the browser version):
+Where data is kept (`connections.json`: connections; the URLs with passwords are encrypted, see below; `saved-queries.json`: saved queries; `desktop-prefs.json`: theme, tabs, history of the desktop app; `ui-prefs.json`: the same for the browser version):
 
 | System | Folder |
 |---|---|
 | Windows | `%APPDATA%\rowveil\` |
 | macOS | `~/Library/Application Support/rowveil/` |
 | Linux | `~/.config/rowveil/` |
+
+**Passwords are encrypted.** Connection URLs in `connections.json` are encrypted:
+
+- Windows: DPAPI. Only your Windows account on this computer can decrypt them.
+- macOS: AES-256-GCM; the key is in the Keychain (item "Rowveil").
+- Linux: AES-256-GCM; the key is in the Secret Service (GNOME Keyring, KWallet). Without one (a server, Docker), the key is in `secret.key` next to `connections.json`, readable by you only.
+
+Connections saved by an earlier version are encrypted at the next start. A copy of `connections.json` on another computer or user account cannot be decrypted: such a connection shows "(cannot decrypt)"; enter its URL again. Encryption protects the file from other users and from copies. A program that runs as your user can still ask the system to decrypt it.
 
 Uninstalling the app keeps this folder.
 
@@ -140,13 +148,14 @@ Other clients (use the path of your `rowveil`):
 | Tool | What it does |
 |---|---|
 | `list_connections` | Names, database types, tags, read-only state |
+| `add_connection` | Tests a connection URL and saves the connection (encrypted). It is read-only for AI tools until you change that |
 | `get_schema` | Tables and views; columns, keys and indexes of a table |
 | `run_sql` | Runs SQL; returns 100 rows by default, up to 5,000 |
 | `redis_command` | Runs a Redis command (`CONFIG` and `ACL` are blocked: they can show passwords) |
 
-**Passwords.** The AI tool never receives a connection URL or a password. They are still stored as plain text in `connections.json`: an AI tool that can read your files can open that file.
+**Passwords.** The AI tool never receives a connection URL or a password, and `connections.json` keeps them encrypted (see above). With `add_connection` the AI tool sends a URL it already knows; Rowveil does not return it.
 
-**Access.** Each connection has an **MCP read-only** setting. It is on by default, also for connections saved before this setting existed. Turn it off to let AI tools run any SQL on that connection. A connection with **Read-only** on is always read-only for AI tools. Connections from environment variables are always read-only for AI tools. A change applies to the next call.
+**Access.** Each connection has an **MCP read-only** setting. It is on by default, also for connections saved before this setting existed. Turn it off to let AI tools run any SQL on that connection. A connection with **Read-only** on is always read-only for AI tools. Connections from environment variables are always read-only for AI tools. A connection added with `add_connection` is read-only for AI tools until you turn the setting off. A change applies to the next call. An open Rowveil window shows a connection added by an AI tool when the window gets focus.
 
 In read-only mode the database blocks the changes: PostgreSQL and MySQL run the statement in a `READ ONLY` transaction and roll it back, a SQLite file is opened read-only, and BigQuery does a dry run first and accepts only `SELECT`. Redis accepts only commands that read. A function with effects outside the transaction (for example `pg_terminate_backend`) still works if the database user may call it: use a database user with few rights for important data.
 

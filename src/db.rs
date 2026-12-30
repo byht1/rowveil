@@ -47,6 +47,9 @@ pub const CONSOLE_ROW_LIMIT: usize = 5000;
 /// Normalize user input into a URL that sqlx understands.
 pub fn normalize_url(raw: &str) -> Result<(Dialect, String)> {
     let url = raw.trim();
+    if crate::secrets::is_sealed(url) {
+        bail!("Cannot decrypt the saved connection URL: it was saved by another user or on another computer. Edit the connection and enter the URL again.");
+    }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
         return Ok((Dialect::Postgres, url.to_string()));

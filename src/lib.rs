@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod prefs;
 pub mod queries;
 pub mod schema;
+pub mod secrets;
 pub mod update;
 
 use axum::extract::{Path, Query, Request, State};
@@ -69,6 +70,9 @@ struct AppState {
     pools: Mutex<HashMap<String, Db>>,
     schemas: RwLock<HashMap<String, Arc<DbSchema>>>,
     store: PathBuf,
+    /// Time and size of connections.json as last read or written: another process (the MCP
+    /// server) can add connections, and then the file is read again.
+    store_stamp: std::sync::Mutex<Option<config::FileStamp>>,
     env_tags: PathBuf,
     queries: RwLock<Vec<queries::SavedQuery>>,
     queries_path: PathBuf,
@@ -105,7 +109,43 @@ type ApiResult<T> = Result<T, ApiError>;
 
 impl AppState {
     async fn conn(&self, id: &str) -> ApiResult<ConnConfig> {
+        if let Some(c) = self.conns.read().await.iter().find(|c| c.id == id) {
+            return Ok(c.clone());
+        }
+        self.sync_user_conns().await;
         self.conns.read().await.iter().find(|c| c.id == id).cloned().ok_or_else(|| not_found("Connection"))
+    }
+
+    /// Reads connections.json again when another process has changed it.
+    async fn sync_user_conns(&self) {
+        let now = config::file_stamp(&self.store);
+        {
+            let mut last = self.store_stamp.lock().unwrap_or_else(|e| e.into_inner());
+            if *last == now {
+                return;
+            }
+            *last = now;
+        }
+        let fresh = config::load_user_connections(&self.store);
+        let mut conns = self.conns.write().await;
+        let stale: Vec<String> = conns
+            .iter()
+            .filter(|c| c.source == "user" && !fresh.iter().any(|f| f.id == c.id && f.url == c.url))
+            .map(|c| c.id.clone())
+            .collect();
+        conns.retain(|c| c.source != "user");
+        conns.extend(fresh);
+        drop(conns);
+        for id in stale {
+            self.reset_connection(&id).await;
+        }
+    }
+
+    /// Saves the user connections and remembers the file stamp, so this write does not count as a change.
+    fn save_conns(&self, conns: &[ConnConfig]) -> anyhow::Result<()> {
+        config::save_user_connections(&self.store, conns)?;
+        *self.store_stamp.lock().unwrap_or_else(|e| e.into_inner()) = config::file_stamp(&self.store);
+        Ok(())
     }
 
     async fn db(&self, id: &str) -> ApiResult<Db> {
@@ -229,6 +269,7 @@ async fn info(State(st): State<Shared>) -> Json<Value> {
 }
 
 async fn list_connections(State(st): State<Shared>) -> Json<Value> {
+    st.sync_user_conns().await;
     let conns = st.conns.read().await;
     Json(json!(conns.iter().map(|c| c.info(st.read_only)).collect::<Vec<_>>()))
 }
@@ -267,10 +308,11 @@ async fn add_connection(State(st): State<Shared>, Json(body): Json<NewConnection
         source: "user".into(),
         scan_limit: None,
     };
+    st.sync_user_conns().await;
     st.pools.lock().await.insert(cfg.id.clone(), db);
     let mut conns = st.conns.write().await;
     conns.push(cfg.clone());
-    config::save_user_connections(&st.store, &conns)?;
+    st.save_conns(&conns)?;
     Ok(Json(json!(cfg.info(st.read_only))))
 }
 
@@ -287,6 +329,7 @@ struct ConnectionPatch {
 /// Renames a saved connection or changes its tags / read-only flag. Connections from the
 /// environment accept only tags (kept in env-connection-tags.json).
 async fn update_connection(State(st): State<Shared>, Path(id): Path<String>, Json(p): Json<ConnectionPatch>) -> ApiResult<Json<Value>> {
+    st.sync_user_conns().await;
     let mut conns = st.conns.write().await;
     let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| not_found("Connection"))?;
     let env = c.source == "env";
@@ -323,7 +366,7 @@ async fn update_connection(State(st): State<Shared>, Path(id): Path<String>, Jso
     if env {
         config::save_env_tag_overrides(&st.env_tags, &conns)?;
     } else {
-        config::save_user_connections(&st.store, &conns)?;
+        st.save_conns(&conns)?;
     }
     Ok(Json(json!(info)))
 }
@@ -440,13 +483,14 @@ async fn delete_query(State(st): State<Shared>, Path(id): Path<String>) -> ApiRe
 }
 
 async fn delete_connection(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    st.sync_user_conns().await;
     let mut conns = st.conns.write().await;
     let pos = conns.iter().position(|c| c.id == id).ok_or_else(|| not_found("Connection"))?;
     if conns[pos].source == "env" {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Connections from environment cannot be removed".into()));
     }
     conns.remove(pos);
-    config::save_user_connections(&st.store, &conns)?;
+    st.save_conns(&conns)?;
     drop(conns);
     st.reset_connection(&id).await;
     Ok(Json(json!({ "ok": true })))
@@ -834,6 +878,11 @@ pub fn router(opts: &Options) -> (Router, PathBuf) {
             c.tags = config::normalize_tags(t);
         }
     }
+    match config::seal_plain_text(&store) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("encrypted {n} saved connection URL(s) in {}", store.display()),
+        Err(e) => tracing::warn!("cannot encrypt the saved connection URLs: {e:#}"),
+    }
     conns.extend(config::load_user_connections(&store));
     let auth = opts
         .basic_auth
@@ -844,6 +893,7 @@ pub fn router(opts: &Options) -> (Router, PathBuf) {
         conns: RwLock::new(conns),
         pools: Mutex::new(HashMap::new()),
         schemas: RwLock::new(HashMap::new()),
+        store_stamp: std::sync::Mutex::new(config::file_stamp(&store)),
         store: store.clone(),
         env_tags,
         queries: RwLock::new(queries::load(&queries_path)),
